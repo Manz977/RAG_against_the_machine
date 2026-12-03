@@ -6,7 +6,15 @@ from typing import List
 import joblib
 import scipy.sparse
 from sklearn.feature_extraction.text import TfidfVectorizer
-from src.models import DocumentChunk
+from tqdm import tqdm
+from src.models import (
+    DocumentChunk,
+    MinimalSearchResults,
+    MinimalSource,
+    RagDataset,
+    StudentSearchResults,
+    UnansweredQuestion,
+)
 
 
 class Retriever:
@@ -119,8 +127,6 @@ class Retriever:
                 )
 
     def search_chunks(self, query: str, k: int = 5) -> List[DocumentChunk]:
-        self.query = query
-        self.k = k
 
         if k < 0:
             raise ValueError("K should not be a negative")
@@ -136,7 +142,7 @@ class Retriever:
 
         similarities = cosine_similarity(query_vector, self.matrix)
 
-        numbers_greater_than_zero: List = []
+        numbers_greater_than_zero: List[int] = []
 
         for row_number, score in enumerate(similarities[0]):
             if score > 0:
@@ -151,9 +157,41 @@ class Retriever:
         )
 
         selected_row_numbers = sorted_highest_first[:k]
-        mathcing_chunks: List[DocumentChunk] = []
+        matching_chunks: List[DocumentChunk] = []
 
         for row_number in selected_row_numbers:
             chunk = self.chunks[row_number]
-            mathcing_chunks.append(chunk)
-        return mathcing_chunks
+            matching_chunks.append(chunk)
+        return matching_chunks
+
+    def search_question(
+        self, question: UnansweredQuestion, k: int = 5
+    ) -> MinimalSearchResults:
+        chunks: List[DocumentChunk] = self.search_chunks(question.question, k)
+
+        source_list: List[MinimalSource] = []
+
+        for chunk in chunks:
+            source_list.append(chunk.source)
+
+        return MinimalSearchResults(
+            question_id=question.question_id,
+            question=question.question,
+            retrieved_sources=source_list,
+        )
+
+    def search_dataset(
+        self, dataset: RagDataset, k: int = 5
+    ) -> StudentSearchResults:
+        if k < 0:
+            raise ValueError("K should not be a negative")
+
+        results: List[MinimalSearchResults] = []
+
+        for question in tqdm(
+            dataset.rag_questions, desc="Searching questions"
+        ):
+            result = self.search_question(question, k)
+            results.append(result)
+
+        return StudentSearchResults(search_results=results, k=k)
