@@ -3,8 +3,10 @@ from pathlib import Path
 from typing import List
 
 import joblib
-from sklearn.feature_extraction.text import TfidfVectorizer
-from scipy.sparse import save_npz
+import re
+import numpy as np
+from sklearn.feature_extraction.text import CountVectorizer
+from scipy.sparse import save_npz, csr_matrix
 from tqdm import tqdm
 
 from src.chunking import chunk_markdown, chunk_python
@@ -99,12 +101,33 @@ def build_index(
 
     chunk_texts: List[str] = [chunk.text for chunk in all_chunks]
 
-    vectorizer = TfidfVectorizer()
-    tfidf_matrix = vectorizer.fit_transform(chunk_texts)
+    vectorizer = CountVectorizer(
+        tokenizer=tokenize_for_search,
+        lowercase=False,
+        token_pattern=None,
+    )
+    count_matrix = csr_matrix(vectorizer.fit_transform(chunk_texts))
 
-    if tfidf_matrix.shape[0] != len(all_chunks):
-        raise ValueError("TF-IDF row count does not match the chunk count")
+    matrix_shape = count_matrix.shape
 
+    if matrix_shape is None:
+        raise ValueError("Count matrix has no shape.")
+
+    if matrix_shape[0] != len(all_chunks):
+        raise ValueError(
+            "Count matrix row count does not match the chunk count"
+        )
+
+    chunk_lengths = np.asarray(count_matrix.sum(axis=1)).ravel()
+    average_chunk_length = float(chunk_lengths.mean())
+    document_frequencies = np.asarray(
+        count_matrix.getnnz(axis=0)
+    ).ravel()
+    number_of_chunks = len(all_chunks)
+    idf_weights = np.log1p(
+        (number_of_chunks - document_frequencies + 0.5)
+        / (document_frequencies + 0.5)
+    )
     chunk_data = [chunk.model_dump() for chunk in all_chunks]
 
     chunks_path = processed_directory / "chunks.json"
@@ -113,10 +136,15 @@ def build_index(
 
     joblib.dump(
         vectorizer,
-        processed_directory / "tfidf_vectorizer.joblib",
+        processed_directory / "count_vectorizer.joblib",
     )
-    save_npz(processed_directory / "tfidf_matrix.npz", tfidf_matrix)
-
+    save_npz(processed_directory / "count_matrix.npz", count_matrix)
+    np.savez(
+        processed_directory / "bm25_stats.npz",
+        chunk_lengths=chunk_lengths,
+        average_chunk_length=average_chunk_length,
+        idf_weights=idf_weights,
+    )
     metadata = {
         "max_chunk_size": max_chunk_size,
         "files_discovered": len(source_files),
@@ -131,3 +159,22 @@ def build_index(
         json.dump(metadata, file, ensure_ascii=False, indent=2)
 
     return metadata
+
+
+def tokenize_for_search(text: str) -> list[str]:
+    words = re.findall(r"[a-zA-Z0-9_]+", text)
+    tokens: list[str] = []
+
+    for word in words:
+        tokens.append(word.lower())
+
+        separated = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", word)
+
+        separated = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", separated)
+
+        components = separated.replace("_", " ").split()
+
+        if len(components) > 1:
+            tokens.extend(component.lower() for component in components)
+
+    return tokens

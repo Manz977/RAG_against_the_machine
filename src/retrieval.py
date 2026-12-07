@@ -1,11 +1,11 @@
 import json
-from sklearn.metrics.pairwise import cosine_similarity
 from pathlib import Path
 from typing import List
 
 import joblib
 import scipy.sparse
-from sklearn.feature_extraction.text import TfidfVectorizer
+import numpy as np
+from sklearn.feature_extraction.text import CountVectorizer
 from tqdm import tqdm
 from src.models import (
     DocumentChunk,
@@ -33,8 +33,9 @@ class Retriever:
 
         required_files = (
             "chunks.json",
-            "tfidf_vectorizer.joblib",
-            "tfidf_matrix.npz",
+            "count_vectorizer.joblib",
+            "count_matrix.npz",
+            "bm25_stats.npz",
         )
 
         for filename in required_files:
@@ -64,17 +65,24 @@ class Retriever:
 
         self.chunks = loaded_list
 
-        vectorizer_path = processed_directory / "tfidf_vectorizer.joblib"
+        vectorizer_path = processed_directory / "count_vectorizer.joblib"
         self.vectorizer = joblib.load(vectorizer_path)
-        if not isinstance(self.vectorizer, TfidfVectorizer):
+        if not isinstance(self.vectorizer, CountVectorizer):
             raise TypeError(
-                "The saved object is not a TF-IDF vectorizer. The index is "
-                "invalid. Rebuild it using the index command."
+                "The saved object is not a count vectorizer. "
+                "Rebuild the index."
             )
 
-        matrix_path = processed_directory / "tfidf_matrix.npz"
+        matrix_path = processed_directory / "count_matrix.npz"
         self.matrix = scipy.sparse.load_npz(matrix_path)
 
+        stats_path = processed_directory / "bm25_stats.npz"
+        with np.load(stats_path, allow_pickle=False) as stats:
+            self.chunk_lengths = stats["chunk_lengths"]
+            self.average_chunk_length = float(
+                stats["average_chunk_length"].item()
+            )
+            self.idf_weights = stats["idf_weights"]
         if not loaded_list:
             raise ValueError(
                 "No chunks were created. The index is invalid. Rebuild it "
@@ -82,8 +90,8 @@ class Retriever:
             )
         if self.matrix.shape[0] != len(loaded_list):
             raise ValueError(
-                "TF-IDF row count does not match the chunk count. The index "
-                "is invalid. Rebuild it using the index command."
+                "Count matrix row count does not match the chunk count. "
+                "The index is invalid. Rebuild it using the index command."
             )
         feature_count = len(self.vectorizer.get_feature_names_out())
         if self.matrix.shape[1] != feature_count:
@@ -91,6 +99,15 @@ class Retriever:
                 "Matrix column count does not match vectorizer features. The "
                 "index is invalid. Rebuild it using the index command."
             )
+        if len(self.chunk_lengths) != self.matrix.shape[0]:
+            raise ValueError("Chunk lengths do not match the matrix rows.")
+        if len(self.idf_weights) != self.matrix.shape[1]:
+            raise ValueError("IDF weights do not match the matrix columns.")
+        if (
+            not np.isfinite(self.average_chunk_length)
+            or self.average_chunk_length <= 0
+        ):
+            raise ValueError("Average chunk length must be positive.")
         for chunk in self.chunks:
             if not chunk.text:
                 raise ValueError(
@@ -125,6 +142,26 @@ class Retriever:
                     "Chunk range does not match its text length. The index is "
                     "invalid. Rebuild it using the index command."
                 )
+        k1 = 1.5
+        b = 0.75
+
+        count_entries = self.matrix.tocoo()
+        length_adjustment = (
+            1.0
+            - b
+            + b * self.chunk_lengths[count_entries.row]
+            / self.average_chunk_length
+        )
+
+        bm25_values = self.idf_weights[count_entries.col] * (
+            count_entries.data * (k1 + 1.0)
+            / (count_entries.data + k1 * length_adjustment)
+        )
+
+        self.bm25_matrix = scipy.sparse.csr_matrix(
+            (bm25_values, (count_entries.row, count_entries.col)),
+            shape=self.matrix.shape
+        )
 
     def search_chunks(self, query: str, k: int = 5) -> List[DocumentChunk]:
 
@@ -140,22 +177,18 @@ class Retriever:
         if query_vector.nnz == 0:
             return []
 
-        similarities = cosine_similarity(query_vector, self.matrix)
+        query_vector.data[:] = 1
+        scores = (query_vector @ self.bm25_matrix.T).toarray().ravel()
 
-        numbers_greater_than_zero: List[int] = []
+        number_greater_than_zero: List[int] = []
 
-        for row_number, score in enumerate(similarities[0]):
+        for row_number, score in enumerate(scores):
             if score > 0:
-                numbers_greater_than_zero.append(row_number)
-
+                number_greater_than_zero.append(row_number)
         sorted_highest_first = sorted(
-            numbers_greater_than_zero,
-            key=lambda row_number: (
-                -similarities[0][row_number],
-                row_number,
-            ),
+            number_greater_than_zero,
+            key=lambda row_number: (-scores[row_number], row_number)
         )
-
         selected_row_numbers = sorted_highest_first[:k]
         matching_chunks: List[DocumentChunk] = []
 
